@@ -1,0 +1,2209 @@
+local Players = game:GetService("Players")
+local HttpService = game:GetService("HttpService")
+local TextChatService = game:GetService("TextChatService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local PathfindingService = game:GetService("PathfindingService")
+local RunService = game:GetService("RunService")
+local CoreGui = game:GetService("CoreGui")
+
+local LocalPlayer = Players.LocalPlayer
+
+local function GetRequest()
+    return (syn and syn.request)
+        or (http and http.request)
+        or (delta and delta.request)
+        or (codex and codex.request)
+        or (fluxus and fluxus.request)
+        or (krnl and krnl.request)
+        or http_request
+        or request
+end
+
+local http_request = GetRequest()
+
+-- =========================================================================
+-- CONFIGURAÇÕES GERAIS
+-- =========================================================================
+local CFG = {
+    BaseURL = "https://node-js-starter--davilucasalves1.replit.app",
+    AskPath = "/api/gemini/ask",
+    PingPath = "/api/hello",
+
+    Ativo = false,
+    ProcessandoFila = false,
+    DelayBase = 1.3,
+    MaxFila = 12,
+    CooldownPlayer = {},
+    MensagensProcessadas = {},
+
+    -- Modos e Apelido
+    UsarApelido = false,
+    Apelido = "Gemini",
+    ApelidoInput = "Gemini",
+    ModoAtivacao = "Trigger", -- Trigger / Livre / Pergunta / Apelido / Figger / AV
+    ModoEconomia18Bit = false,
+    ChatTriggers = {"bot", "ai", "gemini"},
+
+    -- Proximidade frontal e Continuação de conversa
+    DistanciaFrenteDetectar = 12,
+    TempoContinuacao = 24,
+    VerbosContinuacao = {
+        "e", "mas", "tambem", "também", "entao", "então", "dai", "daí",
+        "qual", "quais", "como", "onde", "quando", "quem", "por", "porque",
+        "por que", "por quê", "quanto", "quantos", "se", "isso", "ele", "ela",
+        "eles", "elas", "and", "but", "also", "then", "what", "why", "how",
+        "where", "who", "when", "y", "pero", "tambien", "también", "entonces",
+        "como", "donde", "dónde", "cuando", "cuándo", "quien", "quién"
+    },
+
+    -- Navegação, Fly, Parkour, Exploração, Sobrevivência, Missões e IQ 800
+    SeguirConversasAtivas = true,
+    ExplorarMapaAuto = false,
+    ParkourAtivo = true,
+    ModoSobrevivenciaAuto = true,
+    ModoMissoesAuto = false,
+    ModoJogoAuto = false,
+    LeituraTelaAtiva = true,
+    SabedoriaIQ800 = true,
+
+    MinMensagensParaSeguir = 3,
+    DistanciaParada = 6,
+    JogadorSeguindo = nil,
+    AlvoRoll = nil,
+    MissaoRollAtiva = false,
+    HumorAtual = "Curioso",
+    UltimaVida = 100,
+
+    -- Restrição exclusiva do ;b kit
+    KitDisplayName = "Limbo",
+    KitUserName = "asgdvgsdvgf",
+
+    Debug = true,
+    NotificarErrosPrivado = true
+}
+
+local function MontarURL(baseUrl, path)
+    local b = tostring(baseUrl or ""):gsub("/+$", "")
+    local p = tostring(path or "")
+    if p ~= "" and p:sub(1, 1) ~= "/" then
+        p = "/" .. p
+    end
+    return b .. p
+end
+
+-- =========================================================================
+-- MEMÓRIA COM AUTO-LIMPEZA
+-- =========================================================================
+local STORAGE_FILE = "bot_ai_memoria_v13_max.json"
+local MAX_MEMORIA_BYTES = 180000
+local PLACE_KEY = tostring(game.PlaceId)
+
+local Memoria = {
+    Versao = 13.5,
+    UltimaLimpeza = os.time(),
+    Jogadores = {},
+    NotasSalvas = {},
+    ComandosRecentes = {},
+    EventosTela = {},
+    MissoesDetectadas = {},
+    AmeacasDetectadas = {},
+    SabedoriaBase = {
+        Geral = {
+            "Priorize vida, cobertura e rota segura antes de avancar.",
+            "Se o dano subir rapido, mude de altura ou busque terreno estavel.",
+            "Missao ativa: verifique objetivos proximos, prompts e alvos validos."
+        },
+        Desastres = {
+            "Enchente/agua subindo: busque pontos altos e estruturas elevadas.",
+            "Lava/fogo/acido: evite contato direto e use rotas elevadas ou voo.",
+            "Queda/void: mantenha distancia de bordas sem piso abaixo."
+        },
+        Combate = {
+            "Mantenha distancia segura quando a vida cair abaixo de 45%.",
+            "Evite ficar parado em areas de alto risco ou com projeteis/zonas."
+        }
+    },
+    Mapas = {}
+}
+
+local Rayfield = nil
+local Window = nil
+local FallbackStatusLabel = nil
+
+local function LogConsole(msg)
+    if CFG.Debug then
+        print("[BotAI V13] " .. tostring(msg))
+    end
+end
+
+local function AvisarPrivado(titulo, texto)
+    LogConsole(titulo .. ": " .. tostring(texto))
+    if FallbackStatusLabel then
+        pcall(function()
+            FallbackStatusLabel.Text = tostring(titulo) .. ": " .. tostring(texto)
+        end)
+    end
+    if CFG.NotificarErrosPrivado and Rayfield then
+        pcall(function()
+            Rayfield:Notify({
+                Title = titulo,
+                Content = tostring(texto),
+                Duration = 4
+            })
+        end)
+    end
+end
+
+local function GarantirMapaAtual()
+    Memoria.Mapas[PLACE_KEY] = Memoria.Mapas[PLACE_KEY] or {
+        Percentual = 0,
+        Concluido100 = false,
+        PontosSeguros = {},
+        Marcadores = {}
+    }
+    local m = Memoria.Mapas[PLACE_KEY]
+    m.PontosSeguros = m.PontosSeguros or {}
+    m.Marcadores = m.Marcadores or {}
+    return m
+end
+
+local function LimparMemoriaAntiga(forcar)
+    local okEncode, jsonStr = pcall(function()
+        return HttpService:JSONEncode(Memoria)
+    end)
+
+    local tamanho = okEncode and #jsonStr or 0
+    if not forcar and tamanho < MAX_MEMORIA_BYTES and (os.time() - (Memoria.UltimaLimpeza or 0) < 1800) then
+        return
+    end
+
+    Memoria.UltimaLimpeza = os.time()
+    for _, perfil in pairs(Memoria.Jogadores) do
+        if type(perfil.Historico) == "table" then
+            while #perfil.Historico > 20 do table.remove(perfil.Historico, 1) end
+        end
+        if type(perfil.MemoriasPlayer) == "table" then
+            while #perfil.MemoriasPlayer > 15 do table.remove(perfil.MemoriasPlayer, 1) end
+        end
+    end
+    while #Memoria.NotasSalvas > 60 do table.remove(Memoria.NotasSalvas, 1) end
+    while #Memoria.ComandosRecentes > 40 do table.remove(Memoria.ComandosRecentes, 1) end
+    while #Memoria.EventosTela > 40 do table.remove(Memoria.EventosTela, 1) end
+    while #Memoria.MissoesDetectadas > 30 do table.remove(Memoria.MissoesDetectadas, 1) end
+    while #Memoria.AmeacasDetectadas > 40 do table.remove(Memoria.AmeacasDetectadas, 1) end
+
+    local mapaAtual = GarantirMapaAtual()
+    while #mapaAtual.PontosSeguros > 180 do table.remove(mapaAtual.PontosSeguros, 1) end
+    while #mapaAtual.Marcadores > 80 do table.remove(mapaAtual.Marcadores, 1) end
+end
+
+local function SalvarMemoriaLocal()
+    LimparMemoriaAntiga(false)
+    if type(writefile) == "function" then
+        pcall(function()
+            writefile(STORAGE_FILE, HttpService:JSONEncode(Memoria))
+        end)
+    end
+end
+
+local function CarregarMemoriaLocal()
+    if type(isfile) == "function" and type(readfile) == "function" then
+        pcall(function()
+            if isfile(STORAGE_FILE) then
+                local raw = readfile(STORAGE_FILE)
+                local decoded = HttpService:JSONDecode(raw)
+                if type(decoded) == "table" and type(decoded.Jogadores) == "table" then
+                    Memoria = decoded
+                    Memoria.NotasSalvas = Memoria.NotasSalvas or {}
+                    Memoria.ComandosRecentes = Memoria.ComandosRecentes or {}
+                    Memoria.EventosTela = Memoria.EventosTela or {}
+                    Memoria.MissoesDetectadas = Memoria.MissoesDetectadas or {}
+                    Memoria.AmeacasDetectadas = Memoria.AmeacasDetectadas or {}
+                    Memoria.SabedoriaBase = Memoria.SabedoriaBase or {
+                        Geral = {"Priorize vida, cobertura e rota segura antes de avancar."},
+                        Desastres = {"Enchente/agua subindo: busque pontos altos e estruturas elevadas."},
+                        Combate = {"Mantenha distancia segura quando a vida cair abaixo de 45%."}
+                    }
+                    Memoria.Mapas = Memoria.Mapas or {}
+                    LimparMemoriaAntiga(false)
+                end
+            end
+        end)
+    end
+    GarantirMapaAtual()
+end
+
+CarregarMemoriaLocal()
+
+local function RegistrarComandoMemoria(player, cmdTexto)
+    table.insert(Memoria.ComandosRecentes, {
+        Player = player and player.Name or "Sistema",
+        Comando = cmdTexto,
+        Hora = os.time()
+    })
+    if #Memoria.ComandosRecentes > 40 then
+        table.remove(Memoria.ComandosRecentes, 1)
+    end
+end
+
+-- =========================================================================
+-- LEITURA DE TELA, UI, NOTIFICAÇÕES E SABEDORIA IQ 800
+-- =========================================================================
+local function LerTextosDaTela()
+    local textosEncontrados = {}
+    local vistos = {}
+
+    local function escanearContainer(root, maxItens)
+        if not root then return end
+        local count = 0
+        for _, desc in ipairs(root:GetDescendants()) do
+            if count >= maxItens then break end
+            if desc:IsA("TextLabel") or desc:IsA("TextButton") then
+                local okVis, vis = pcall(function() return desc.Visible end)
+                if okVis and vis then
+                    local okTxt, raw = pcall(function() return desc.Text end)
+                    if okTxt and type(raw) == "string" then
+                        local limpo = raw:gsub("[%c]", " "):gsub("%s+", " "):match("^%s*(.-)%s*$") or ""
+                        if #limpo >= 3 and #limpo <= 90 and not vistos[limpo] then
+                            vistos[limpo] = true
+                            table.insert(textosEncontrados, limpo)
+                            count += 1
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    pcall(function()
+        local pg = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        escanearContainer(pg, 35)
+    end)
+
+    pcall(function()
+        escanearContainer(CoreGui, 15)
+    end)
+
+    return textosEncontrados
+end
+
+local function AnalisarTelaEMissoes()
+    local textos = LerTextosDaTela()
+    local missoes = {}
+    local alertas = {}
+
+    for _, t in ipairs(textos) do
+        local l = t:lower()
+        if l:find("quest") or l:find("missao") or l:find("missão") or l:find("objective")
+            or l:find("task") or l:find("wave") or l:find("round") or l:find("collect")
+            or l:find("stage") or l:find("level") or l:find("colet") or l:find("derrot") then
+            table.insert(missoes, t)
+        end
+
+        if l:find("flood") or l:find("lava") or l:find("meteor") or l:find("tsunami")
+            or l:find("tornado") or l:find("earthquake") or l:find("acid") or l:find("danger")
+            or l:find("perigo") or l:find("desastre") or l:find("disaster") or l:find("warning") then
+            table.insert(alertas, t)
+        end
+    end
+
+    if #textos > 0 then
+        table.insert(Memoria.EventosTela, {
+            Hora = os.time(),
+            Resumo = table.concat(textos, " | "):sub(1, 220)
+        })
+        while #Memoria.EventosTela > 40 do table.remove(Memoria.EventosTela, 1) end
+    end
+
+    if #missoes > 0 then
+        Memoria.MissoesDetectadas = missoes
+    end
+
+    if #alertas > 0 then
+        for _, al in ipairs(alertas) do
+            table.insert(Memoria.AmeacasDetectadas, { Hora = os.time(), Texto = al })
+        end
+        while #Memoria.AmeacasDetectadas > 40 do table.remove(Memoria.AmeacasDetectadas, 1) end
+    end
+
+    return textos, missoes, alertas
+end
+
+local function SabedoriaResponderLocal(pergunta)
+    local p = tostring(pergunta or ""):lower()
+    if p:find("desastre") or p:find("lava") or p:find("enchente") or p:find("disaster") or p:find("flood") then
+        return table.concat(Memoria.SabedoriaBase.Desastres, " ")
+    end
+    if p:find("missao") or p:find("missão") or p:find("quest") or p:find("jogar") or p:find("sobreviv") then
+        return table.concat(Memoria.SabedoriaBase.Geral, " ")
+    end
+    if p:find("dano") or p:find("vida") or p:find("morrer") or p:find("hp") or p:find("combate") then
+        return table.concat(Memoria.SabedoriaBase.Combate, " ")
+    end
+    return nil
+end
+
+local function AvaliarPerigoManipulacao(msgLower)
+    local termos = {"engana", "mentir", "manipul", "forca", "força", "obrig", "trai", "armadilha"}
+    local pontos = 0
+    for _, t in ipairs(termos) do
+        if msgLower:find(t, 1, true) then
+            pontos += 12
+        end
+    end
+    return math.min(pontos, 35)
+end
+
+-- =========================================================================
+-- IDIOMA, ANTI-TAG, ANTI-CORTE E ANTI-EXPOSIÇÃO
+-- =========================================================================
+local function DetectarIdioma(texto)
+    local m = " " .. tostring(texto or ""):lower() .. " "
+    local scorePT, scoreEN, scoreES = 0, 0, 0
+
+    local ptWords = {
+        " que ", " nao ", " não ", " voce ", " você ", " oi ", " ola ", " olá ",
+        " tudo ", " bem ", " como ", " por ", " para ", " com ", " obg ", " obrigado ",
+        " valeu ", " tchau ", " flw ", " mano ", " cara ", " salva ", " memoria ",
+        " memória ", " cabeca ", " cabeça ", " segue ", " pula ", " void ", " onde ", " voe ", " voa "
+    }
+    local enWords = {
+        " the ", " you ", " are ", " what ", " how ", " hello ", " hi ", " hey ",
+        " thanks ", " thank ", " bye ", " friend ", " add ", " please ", " why ",
+        " where ", " who ", " can ", " do ", " not ", " save ", " memory ", " follow ", " jump ", " fly "
+    }
+    local esWords = {
+        " hola ", " que ", " como ", " estas ", " estás ", " gracias ", " adios ",
+        " adiós ", " amigo ", " por favor ", " donde ", " dónde ", " quien ", " quién ",
+        " bueno ", " pero ", " guarda ", " memoria ", " sigue ", " salta ", " vuela "
+    }
+
+    for _, w in ipairs(ptWords) do
+        if m:find(w, 1, true) then scorePT += 2 end
+    end
+    for _, w in ipairs(enWords) do
+        if m:find(w, 1, true) then scoreEN += 2 end
+    end
+    for _, w in ipairs(esWords) do
+        if m:find(w, 1, true) then scoreES += 2 end
+    end
+
+    if m:find("[ãõçáéíóúâêô]") then scorePT += 4 end
+    if m:find("[ñ¿¡]") then scoreES += 4 end
+
+    if scoreEN > scorePT and scoreEN > scoreES then return "EN" end
+    if scoreES > scorePT and scoreES > scoreEN then return "ES" end
+    return "PT"
+end
+
+local function GetPerfilPlayer(player)
+    local key = tostring(player.UserId)
+    local perfil = Memoria.Jogadores[key]
+
+    local firstName = player.Name or "Desconhecido"
+    local secondName = player.DisplayName or firstName
+
+    if not perfil then
+        perfil = {
+            UserId = player.UserId,
+            FirstName = firstName,
+            SecondName = secondName,
+            IdiomaFixo = nil,
+            Tolerancia = 65,
+            Perigo = 0,
+            Interacoes = 0,
+            Despedidas = {},
+            Historico = {},
+            MemoriasPlayer = {},
+            UltimaConversaTick = 0,
+            UltimoVerbo = nil,
+            Opiniao = "Amigavel"
+        }
+        Memoria.Jogadores[key] = perfil
+    else
+        perfil.FirstName = firstName
+        perfil.SecondName = secondName
+        perfil.MemoriasPlayer = perfil.MemoriasPlayer or {}
+        perfil.UltimaConversaTick = perfil.UltimaConversaTick or 0
+    end
+
+    return perfil
+end
+
+local function ResolverIdiomaJogador(player, textoAtual)
+    local perfil = GetPerfilPlayer(player)
+    local detectado = DetectarIdioma(textoAtual)
+
+    if not perfil.IdiomaFixo then
+        perfil.IdiomaFixo = detectado
+    else
+        local m = " " .. tostring(textoAtual or ""):lower() .. " "
+        local trocaEN = m:find(" speak english", 1, true) or m:find(" in english", 1, true) or (detectado == "EN" and #m > 18)
+        local trocaES = m:find(" habla espanol", 1, true) or m:find(" en español", 1, true) or (detectado == "ES" and #m > 18)
+        local trocaPT = m:find(" fala portugues", 1, true) or m:find(" em português", 1, true) or (detectado == "PT" and #m > 18)
+
+        if trocaEN and detectado == "EN" then
+            perfil.IdiomaFixo = "EN"
+        elseif trocaES and detectado == "ES" then
+            perfil.IdiomaFixo = "ES"
+        elseif trocaPT and detectado == "PT" then
+            perfil.IdiomaFixo = "PT"
+        end
+    end
+
+    return perfil.IdiomaFixo or "PT"
+end
+
+local function AplicarAntiTag(txt)
+    if type(txt) ~= "string" then return "" end
+    txt = txt:gsub("<.->", "")
+    txt = txt:gsub("https?://%S+", "")
+    txt = txt:gsub("www%.%S+", "")
+    txt = txt:gsub("[%c]", "")
+    txt = txt:gsub("(.)%1%1+", "%1%1")
+    txt = txt:gsub("%d%d%d%d%d+", function(seq)
+        return seq:sub(1, 4)
+    end)
+    txt = txt:gsub("[#@%$%%&%*]+", "")
+    txt = txt:gsub("%s+", " ")
+    return txt:match("^%s*(.-)%s*$") or ""
+end
+
+local function CortarProfissionalmente(txt, limite)
+    limite = limite or 116
+    txt = AplicarAntiTag(txt)
+    if #txt == 0 then return nil end
+    if #txt <= limite then return txt end
+
+    local janela = txt:sub(1, limite)
+
+    local melhorFim = nil
+    for pos in janela:gmatch("()[%.%!%?]") do
+        if pos >= math.floor(limite * 0.42) then
+            melhorFim = pos
+        end
+    end
+    if melhorFim then
+        return janela:sub(1, melhorFim):match("^%s*(.-)%s*$")
+    end
+
+    local melhorPausa = nil
+    for pos in janela:gmatch("()[,;:]") do
+        if pos >= math.floor(limite * 0.50) then
+            melhorPausa = pos
+        end
+    end
+    if melhorPausa then
+        return janela:sub(1, melhorPausa - 1):match("^%s*(.-)%s*$") .. "."
+    end
+
+    local ultimoEspaco = janela:match("^.*()%s+")
+    if ultimoEspaco and ultimoEspaco >= math.floor(limite * 0.45) then
+        return janela:sub(1, ultimoEspaco - 1):match("^%s*(.-)%s*$")
+    end
+
+    return janela:match("^%s*(.-)%s*$")
+end
+
+local function ContemExposicaoTecnica(txt)
+    local l = tostring(txt or ""):lower()
+    local proibidos = {
+        "<!doctype", "<html", "this app isn't live yet", "application error",
+        "bad gateway", "service unavailable", "gateway timeout",
+        "sou um bot", "sou uma ia", "inteligencia artificial", "inteligência artificial",
+        "modelo de linguagem", "language model", "openai", "gemini", "replit",
+        "luau", "executor", "delta executor", "rayfield", "script", "api",
+        "system prompt", "tolerancia:", "perigo:", "18-bit", "json", "voidedge"
+    }
+    for _, termo in ipairs(proibidos) do
+        if l:find(termo, 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+local function SanitizarSaidaFinal(txt, idioma)
+    local limite = CFG.ModoEconomia18Bit and 86 or 116
+    local limpa = CortarProfissionalmente(txt, limite)
+    if not limpa then return nil end
+
+    limpa = limpa:gsub("[Tt]oler[aâ]ncia%s*:%s*%d+/?%d*", "")
+    limpa = limpa:gsub("[Pp]erigo%s*:%s*%d+/?%d*", "")
+    limpa = limpa:gsub("VoidEdge_%d+", "o abismo")
+    limpa = limpa:gsub("Obstaculo_%d+", "esse obstaculo")
+    limpa = limpa:gsub("%s+", " "):match("^%s*(.-)%s*$") or ""
+
+    if #limpa == 0 then return nil end
+
+    if ContemExposicaoTecnica(limpa) then
+        if idioma == "EN" then
+            return "Just playing around here like everyone else."
+        elseif idioma == "ES" then
+            return "Solo jugando tranquilo aqui como todos."
+        end
+        return "To so jogando de boa aqui como todo mundo."
+    end
+
+    return limpa
+end
+
+-- =========================================================================
+-- MENTALISMO & LEITURA ESPACIAL (PARA ONDE O JOGADOR ESTÁ APONTANDO)
+-- =========================================================================
+local function AnalisarParaOndePlayerAponta(targetPlayer)
+    local char = targetPlayer and targetPlayer.Character
+    if not char then return "nao da pra ver agora" end
+
+    local head = char:FindFirstChild("Head")
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local origemPart = head or hrp
+    if not origemPart then return "sem posicao visivel" end
+
+    local origem = origemPart.Position
+    local direcao = origemPart.CFrame.LookVector
+
+    local tool = char:FindFirstChildOfClass("Tool")
+    local rightArm = char:FindFirstChild("RightHand") or char:FindFirstChild("Right Arm")
+    if rightArm and hrp then
+        if (rightArm.Position.Y - hrp.Position.Y) > 0.4 then
+            direcao = (rightArm.Position - origem).Unit
+        end
+    end
+
+    local rayParams = RaycastParams.new()
+    rayParams.FilterType = Enum.RaycastFilterType.Exclude
+    rayParams.FilterDescendantsInstances = {char}
+
+    local hit = workspace:Raycast(origem, direcao * 90, rayParams)
+    local destinoPos = hit and hit.Position or (origem + direcao * 45)
+
+    local jogadorMaisProximo = nil
+    local menorDistPlayer = 12
+    for _, outro in ipairs(Players:GetPlayers()) do
+        if outro ~= targetPlayer and outro.Character and outro.Character:FindFirstChild("HumanoidRootPart") then
+            local dist = (outro.Character.HumanoidRootPart.Position - destinoPos).Magnitude
+            if dist < menorDistPlayer then
+                menorDistPlayer = dist
+                jogadorMaisProximo = outro
+            end
+        end
+    end
+
+    if jogadorMaisProximo then
+        if jogadorMaisProximo == LocalPlayer then
+            return "apontando direto pra mim"
+        end
+        return "apontando na direcao de " .. jogadorMaisProximo.DisplayName
+    end
+
+    local mapaAtual = GarantirMapaAtual()
+    for _, marc in ipairs(mapaAtual.Marcadores) do
+        local mPos = Vector3.new(marc.x, marc.y, marc.z)
+        if (mPos - destinoPos).Magnitude <= 16 then
+            if marc.Tipo == "Void" then
+                return "apontando pro abismo"
+            else
+                return "apontando pra um obstaculo no caminho"
+            end
+        end
+    end
+
+    if not hit then
+        return "apontando pro horizonte/vazio"
+    end
+
+    local inst = hit.Instance
+    local nomeObj = inst.Name
+    if inst.Parent and inst.Parent ~= workspace and not inst.Parent:IsA("Folder") then
+        nomeObj = inst.Parent.Name
+    end
+    nomeObj = nomeObj:gsub("[^%w%s_%-]", ""):sub(1, 24)
+    if #nomeObj == 0 then nomeObj = "uma estrutura" end
+
+    local prefixoTool = tool and ("com " .. tool.Name .. " ") or ""
+    return prefixoTool .. "apontando para " .. nomeObj
+end
+
+-- =========================================================================
+-- CARTOGRAFIA, FLY, PARKOUR, SOBREVIVÊNCIA, MISSÕES E NAVEGAÇÃO
+-- =========================================================================
+local NavegandoAtivo = false
+local AlvoAtualNavegacao = nil
+local VoandoAtivo = false
+local ConexaoFly = nil
+
+local function PararFly()
+    VoandoAtivo = false
+    if ConexaoFly then
+        ConexaoFly:Disconnect()
+        ConexaoFly = nil
+    end
+    pcall(function()
+        local char = LocalPlayer.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        if hrp then
+            local bv = hrp:FindFirstChild("BotAIFlyVelocity")
+            if bv then bv:Destroy() end
+        end
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if hum then hum.PlatformStand = false end
+    end)
+end
+
+local function RegistrarMarcadorMapa(tipo, posicao)
+    local mapa = GarantirMapaAtual()
+    for _, m in ipairs(mapa.Marcadores) do
+        if m.Tipo == tipo and (Vector3.new(m.x, m.y, m.z) - posicao).Magnitude < 14 then
+            return m.Nome
+        end
+    end
+
+    local contador = 1
+    for _, m in ipairs(mapa.Marcadores) do
+        if m.Tipo == tipo then contador += 1 end
+    end
+
+    local nomeMarcador = (tipo == "Void" and ("VoidEdge_" .. contador)) or ("Obstaculo_" .. contador)
+    table.insert(mapa.Marcadores, {
+        Nome = nomeMarcador,
+        Tipo = tipo,
+        x = math.floor(posicao.X * 10) / 10,
+        y = math.floor(posicao.Y * 10) / 10,
+        z = math.floor(posicao.Z * 10) / 10
+    })
+    SalvarMemoriaLocal()
+    return nomeMarcador
+end
+
+local function RegistrarPontoSeguro(posicao)
+    local mapa = GarantirMapaAtual()
+    for _, p in ipairs(mapa.PontosSeguros) do
+        if (Vector3.new(p.x, p.y, p.z) - posicao).Magnitude < 10 then
+            return
+        end
+    end
+
+    table.insert(mapa.PontosSeguros, {
+        x = math.floor(posicao.X * 10) / 10,
+        y = math.floor(posicao.Y * 10) / 10,
+        z = math.floor(posicao.Z * 10) / 10
+    })
+
+    local totalNodes = #mapa.PontosSeguros + (#mapa.Marcadores * 3)
+    local novoPercentual = math.min(100, math.floor((totalNodes / 120) * 100))
+    mapa.Percentual = math.max(mapa.Percentual, novoPercentual)
+
+    if mapa.Percentual >= 100 and not mapa.Concluido100 then
+        mapa.Concluido100 = true
+        AvisarPrivado("Mapa 100% Conhecido", "Cartografia confirmada 100% neste mapa!")
+    end
+
+    SalvarMemoriaLocal()
+end
+
+local function BuscarMarcadorVoidMaisProximo(origemPos)
+    local mapa = GarantirMapaAtual()
+    local melhor = nil
+    local menorDist = math.huge
+    for _, m in ipairs(mapa.Marcadores) do
+        if m.Tipo == "Void" then
+            local pos = Vector3.new(m.x, m.y, m.z)
+            local d = (pos - origemPos).Magnitude
+            if d < menorDist then
+                menorDist = d
+                melhor = { Nome = m.Nome, Posicao = pos }
+            end
+        end
+    end
+    return melhor
+end
+
+local function BuscarPontoAltoMaisProximo(origemPos)
+    local melhorPos = nil
+    local melhorY = origemPos.Y + 8
+    local mapa = GarantirMapaAtual()
+    for _, p in ipairs(mapa.PontosSeguros) do
+        local cand = Vector3.new(p.x, p.y, p.z)
+        if cand.Y > melhorY and (cand - origemPos).Magnitude < 140 then
+            melhorY = cand.Y
+            melhorPos = cand
+        end
+    end
+    return melhorPos
+end
+
+local function VerificarPerigoAmbiente(posicao, ignorarVoid)
+    if not ignorarVoid and posicao.Y < (workspace.FallenPartsDestroyHeight + 18) then
+        RegistrarMarcadorMapa("Void", posicao)
+        return true, "Void"
+    end
+
+    local rayParams = RaycastParams.new()
+    rayParams.FilterType = Enum.RaycastFilterType.Exclude
+    if LocalPlayer.Character then
+        rayParams.FilterDescendantsInstances = {LocalPlayer.Character}
+    end
+
+    local chao = workspace:Raycast(posicao + Vector3.new(0, 2.5, 0), Vector3.new(0, -32, 0), rayParams)
+    if not chao then
+        if not ignorarVoid then
+            RegistrarMarcadorMapa("Void", posicao)
+            return true, "Borda/Void"
+        end
+        return false, nil
+    end
+
+    if chao.Instance then
+        local nome = chao.Instance.Name:lower()
+        if nome:find("lava") or nome:find("kill") or nome:find("acid") or nome:find("void") or nome:find("death") or nome:find("damage") or nome:find("fire") then
+            RegistrarMarcadorMapa("Obstaculo", posicao)
+            return true, "Superficie letal"
+        end
+    end
+
+    local overlap = OverlapParams.new()
+    overlap.FilterType = Enum.RaycastFilterType.Exclude
+    if LocalPlayer.Character then
+        overlap.FilterDescendantsInstances = {LocalPlayer.Character}
+    end
+
+    local partesProximas = workspace:GetPartBoundsInRadius(posicao, 6.5, overlap)
+    for _, part in ipairs(partesProximas) do
+        local n = part.Name:lower()
+        if n:find("vip") or n:find("gamepass") or n:find("robux") or n:find("pass") or n:find("locked") or n:find("restricted") then
+            RegistrarMarcadorMapa("Obstaculo", posicao)
+            return true, "Area restrita/Gamepass"
+        end
+        local prompt = part:FindFirstChildOfClass("ProximityPrompt")
+        if prompt then
+            local pText = ((prompt.ActionText or "") .. " " .. (prompt.ObjectText or "")):lower()
+            if pText:find("robux") or pText:find("pass") or pText:find("vip") or pText:find("buy") or pText:find("comprar") then
+                RegistrarMarcadorMapa("Obstaculo", posicao)
+                return true, "Prompt de compra"
+            end
+        end
+    end
+
+    return false, nil
+end
+
+local function ExecutarPassoParkour(char, hum, hrp, destinoPos)
+    if not CFG.ParkourAtivo then return end
+
+    local rayParams = RaycastParams.new()
+    rayParams.FilterType = Enum.RaycastFilterType.Exclude
+    rayParams.FilterDescendantsInstances = {char}
+
+    local dirPlana = Vector3.new(destinoPos.X - hrp.Position.X, 0, destinoPos.Z - hrp.Position.Z)
+    if dirPlana.Magnitude < 0.5 then return end
+    dirPlana = dirPlana.Unit
+
+    local hitBaixo = workspace:Raycast(hrp.Position - Vector3.new(0, 1.8, 0), dirPlana * 4.2, rayParams)
+    local hitMedio = workspace:Raycast(hrp.Position + Vector3.new(0, 0.5, 0), dirPlana * 4.2, rayParams)
+    local hitAlto = workspace:Raycast(hrp.Position + Vector3.new(0, 2.8, 0), dirPlana * 4.2, rayParams)
+
+    if hitBaixo and not hitAlto then
+        hum.Jump = true
+        if hrp.AssemblyLinearVelocity.Y < 10 then
+            hrp.AssemblyLinearVelocity = Vector3.new(dirPlana.X * 18, 38, dirPlana.Z * 18)
+        end
+    elseif hitBaixo and hitMedio and hitAlto then
+        RegistrarMarcadorMapa("Obstaculo", hitMedio.Position)
+    else
+        local pontoFrente = hrp.Position + (dirPlana * 4.5)
+        local chaoFrente = workspace:Raycast(pontoFrente, Vector3.new(0, -10, 0), rayParams)
+        local pontoAlem = hrp.Position + (dirPlana * 9.5)
+        local chaoAlem = workspace:Raycast(pontoAlem, Vector3.new(0, -12, 0), rayParams)
+
+        if not chaoFrente and chaoAlem then
+            hum.Jump = true
+            hrp.AssemblyLinearVelocity = Vector3.new(dirPlana.X * 22, 42, dirPlana.Z * 22)
+        end
+    end
+end
+
+local function VoarAtePosicao(destinoPos, velocidade, ignorarVoid)
+    velocidade = velocidade or 28
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not hum or not hrp then return false end
+
+    PararFly()
+    VoandoAtivo = true
+    hum.PlatformStand = true
+
+    local bv = Instance.new("BodyVelocity")
+    bv.Name = "BotAIFlyVelocity"
+    bv.MaxForce = Vector3.new(1e5, 1e5, 1e5)
+    bv.Velocity = Vector3.zero
+    bv.Parent = hrp
+
+    local chegou = false
+    local t0 = tick()
+
+    while VoandoAtivo and CFG.Ativo and (tick() - t0 < 8) do
+        if not hrp or not hrp.Parent then break end
+        local delta = destinoPos - hrp.Position
+        local dist = delta.Magnitude
+        if dist <= 4.5 then
+            chegou = true
+            break
+        end
+
+        local proxPos = hrp.Position + (delta.Unit * math.min(dist, 5))
+        if not ignorarVoid then
+            local perigo = VerificarPerigoAmbiente(proxPos, false)
+            if perigo then
+                break
+            end
+        end
+
+        bv.Velocity = delta.Unit * velocidade
+        hrp.CFrame = CFrame.lookAt(hrp.Position, destinoPos)
+        task.wait(0.05)
+    end
+
+    PararFly()
+    pcall(function() hum.PlatformStand = false end)
+    return chegou
+end
+
+local function MoverAtePosicaoComSeguranca(destinoPos, opcoes)
+    opcoes = opcoes or {}
+    if opcoes.UsarFly then
+        return VoarAtePosicao(destinoPos, opcoes.Velocidade or 28, opcoes.IgnorarVoid)
+    end
+
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not hum or not hrp then return false end
+
+    if opcoes.VelocidadeWalk then
+        hum.WalkSpeed = opcoes.VelocidadeWalk
+    end
+
+    if not opcoes.IgnorarVoid then
+        local perigoDest = VerificarPerigoAmbiente(destinoPos, false)
+        if perigoDest then
+            return false
+        end
+    end
+
+    local path = PathfindingService:CreatePath({
+        AgentRadius = 2.1,
+        AgentHeight = 5,
+        AgentCanJump = true,
+        AgentCanClimb = true,
+        WaypointSpacing = 3.5
+    })
+
+    local ok = pcall(function()
+        path:ComputeAsync(hrp.Position, destinoPos)
+    end)
+
+    if not ok or path.Status ~= Enum.PathStatus.Success then
+        RegistrarMarcadorMapa("Obstaculo", destinoPos)
+        return false
+    end
+
+    local waypoints = path:GetWaypoints()
+    for i = 2, #waypoints do
+        if not CFG.Ativo then return false end
+        if opcoes.Token and AlvoAtualNavegacao ~= opcoes.Token then
+            return false
+        end
+
+        local wp = waypoints[i]
+        if not opcoes.IgnorarVoid then
+            local perigoWp = VerificarPerigoAmbiente(wp.Position, false)
+            if perigoWp then
+                hum:MoveTo(hrp.Position)
+                return false
+            end
+        end
+
+        if wp.Action == Enum.PathWaypointAction.Jump then
+            hum.Jump = true
+        end
+
+        ExecutarPassoParkour(char, hum, hrp, wp.Position)
+        hum:MoveTo(wp.Position)
+        RegistrarPontoSeguro(hrp.Position)
+
+        local chegouPasso = false
+        local t0 = tick()
+        while tick() - t0 < 2.0 do
+            if not hrp or not hrp.Parent then return false end
+            if (hrp.Position - wp.Position).Magnitude < 3.5 then
+                chegouPasso = true
+                break
+            end
+            ExecutarPassoParkour(char, hum, hrp, wp.Position)
+            task.wait(0.1)
+        end
+
+        if not chegouPasso then
+            RegistrarMarcadorMapa("Obstaculo", wp.Position)
+            hum:MoveTo(hrp.Position)
+            return false
+        end
+    end
+
+    return true
+end
+
+local function ExecutarEvasaoSobrevivencia(motivo)
+    local char = LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+
+    local pontoAlto = BuscarPontoAltoMaisProximo(hrp.Position)
+    if pontoAlto then
+        VoarAtePosicao(pontoAlto + Vector3.new(0, 3, 0), 32, false)
+    else
+        VoarAtePosicao(hrp.Position + Vector3.new(0, 18, 0), 28, false)
+    end
+    LogConsole("Sobrevivencia ativada por: " .. tostring(motivo))
+end
+
+local function ExecutarPassoMissaoEJogo()
+    local char = LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not hrp or not hum then return end
+
+    pcall(function()
+        local tool = char:FindFirstChildOfClass("Tool")
+        if tool then tool:Activate() end
+    end)
+
+    local overlap = OverlapParams.new()
+    overlap.FilterType = Enum.RaycastFilterType.Exclude
+    overlap.FilterDescendantsInstances = {char}
+
+    local partes = workspace:GetPartBoundsInRadius(hrp.Position, 26, overlap)
+    for _, part in ipairs(partes) do
+        local prompt = part:FindFirstChildOfClass("ProximityPrompt")
+        if prompt and prompt.Enabled then
+            local txt = ((prompt.ActionText or "") .. " " .. (prompt.ObjectText or "")):lower()
+            if not txt:find("robux") and not txt:find("buy") and not txt:find("comprar") then
+                MoverAtePosicaoComSeguranca(part.Position, { Token = "missao_passo" })
+                pcall(function()
+                    if type(fireproximityprompt) == "function" then
+                        fireproximityprompt(prompt)
+                    end
+                end)
+                return
+            end
+        end
+
+        local click = part:FindFirstChildOfClass("ClickDetector")
+        if click then
+            MoverAtePosicaoComSeguranca(part.Position, { Token = "missao_passo" })
+            pcall(function()
+                if type(fireclickdetector) == "function" then
+                    fireclickdetector(click)
+                end
+            end)
+            return
+        end
+    end
+end
+
+local function CalcularRotaELevarJogador(solicitante, msgComando, idioma)
+    local char = LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+
+    local m = msgComando:lower()
+    local usarFly = m:find("voando", 1, true) or m:find("voe", 1, true) or m:find("fly", 1, true)
+    local devagar = m:find("devagar", 1, true) or m:find("calma", 1, true) or m:find("slow", 1, true)
+
+    local origemSol = (solicitante.Character and solicitante.Character:FindFirstChild("HumanoidRootPart") and solicitante.Character.HumanoidRootPart.Position) or hrp.Position
+    local lookSol = (solicitante.Character and solicitante.Character:FindFirstChild("HumanoidRootPart") and solicitante.Character.HumanoidRootPart.CFrame.LookVector) or hrp.CFrame.LookVector
+    local destino = origemSol + (lookSol * 32)
+
+    local mapa = GarantirMapaAtual()
+    if #mapa.PontosSeguros > 0 then
+        for _, p in ipairs(mapa.PontosSeguros) do
+            local candidato = Vector3.new(p.x, p.y, p.z)
+            local distCandidato = (candidato - origemSol).Magnitude
+            if distCandidato >= 16 and distCandidato <= 55 and not VerificarPerigoAmbiente(candidato, false) then
+                destino = candidato
+                break
+            end
+        end
+    end
+
+    local pathTest = PathfindingService:CreatePath({ AgentRadius = 2.1, AgentHeight = 5, AgentCanJump = true })
+    pcall(function() pathTest:ComputeAsync(hrp.Position, destino) end)
+
+    local regraTexto = usarFly and "Regra: indo voando" or (devagar and "Regra: andando devagar" or "Regra: seguindo rota segura")
+    if idioma == "EN" then
+        SendChat("Route calculated! Follow me, I am going by your rule (" .. regraTexto .. ").", idioma)
+    elseif idioma == "ES" then
+        SendChat("Ruta calculada! Sigeme, voy segun tu regla (" .. regraTexto .. ").", idioma)
+    else
+        SendChat("Rota calculada! Me segue que eu vou pela sua regra (" .. regraTexto .. ").", idioma)
+    end
+
+    task.spawn(function()
+        MoverAtePosicaoComSeguranca(destino, {
+            UsarFly = usarFly,
+            Velocidade = devagar and 16 or 28,
+            VelocidadeWalk = devagar and 11 or 16
+        })
+        SendChat("Chegamos ao destino da rota!", idioma)
+    end)
+end
+
+local function IrAtePlayerComSeguranca(targetPlayer, aoChegarCallback, opcoes)
+    if not CFG.Ativo or not targetPlayer or targetPlayer == LocalPlayer then return end
+    local token = "player_" .. tostring(targetPlayer.UserId)
+    if NavegandoAtivo and AlvoAtualNavegacao == token then return end
+
+    local char = LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local targetHrp = targetPlayer.Character and targetPlayer.Character:FindFirstChild("HumanoidRootPart")
+    if not hrp or not targetHrp then return end
+
+    if (hrp.Position - targetHrp.Position).Magnitude <= CFG.DistanciaParada then
+        if aoChegarCallback then aoChegarCallback(true) end
+        return
+    end
+
+    NavegandoAtivo = true
+    AlvoAtualNavegacao = token
+
+    task.spawn(function()
+        local destinoAlvo = targetHrp.Position - ((targetHrp.Position - hrp.Position).Unit * 3.5)
+        local opts = opcoes or {}
+        opts.Token = token
+        local sucesso = MoverAtePosicaoComSeguranca(destinoAlvo, opts)
+        if AlvoAtualNavegacao == token then
+            NavegandoAtivo = false
+            AlvoAtualNavegacao = nil
+        end
+        if aoChegarCallback then
+            aoChegarCallback(sucesso)
+        end
+    end)
+end
+
+-- =========================================================================
+-- LOOP AUTÔNOMO DE NAVEGAÇÃO, SOBREVIVÊNCIA, MISSÕES E HUMOR
+-- =========================================================================
+local AnguloExploracao = 0
+
+task.spawn(function()
+    local ultimoTrocaHumor = tick()
+    local humores = {"Curioso", "Focado", "Tranquilo", "Atento"}
+
+    while true do
+        task.wait(1.2)
+        if not CFG.Ativo then continue end
+
+        if tick() - ultimoTrocaHumor > 85 then
+            ultimoTrocaHumor = tick()
+            CFG.HumorAtual = humores[math.random(1, #humores)]
+            AnguloExploracao = AnguloExploracao + math.rad(math.random(45, 135))
+        end
+
+        pcall(function()
+            local char = LocalPlayer.Character
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            local hrp = char and char:FindFirstChild("HumanoidRootPart")
+
+            if hum and hrp then
+                local vidaAtual = hum.Health
+                if vidaAtual < CFG.UltimaVida and CFG.ModoSobrevivenciaAuto then
+                    ExecutarEvasaoSobrevivencia("queda de vida")
+                end
+                CFG.UltimaVida = vidaAtual
+
+                local perigoLocal = VerificarPerigoAmbiente(hrp.Position, false)
+                if perigoLocal and CFG.ModoSobrevivenciaAuto then
+                    ExecutarEvasaoSobrevivencia("perigo no piso")
+                end
+            end
+
+            if CFG.LeituraTelaAtiva then
+                local _, _, alertas = AnalisarTelaEMissoes()
+                if #alertas > 0 and CFG.ModoSobrevivenciaAuto then
+                    ExecutarEvasaoSobrevivencia("alerta na tela")
+                end
+            end
+
+            if CFG.ModoMissoesAuto or CFG.ModoJogoAuto then
+                ExecutarPassoMissaoEJogo()
+            end
+        end)
+
+        if CFG.JogadorSeguindo and CFG.JogadorSeguindo.Parent == Players then
+            IrAtePlayerComSeguranca(CFG.JogadorSeguindo)
+            continue
+        end
+
+        if CFG.MissaoRollAtiva and CFG.AlvoRoll and CFG.AlvoRoll.Parent == Players then
+            IrAtePlayerComSeguranca(CFG.AlvoRoll)
+            continue
+        end
+
+        if CFG.ExplorarMapaAuto and not NavegandoAtivo then
+            local char = LocalPlayer.Character
+            local hrp = char and char:FindFirstChild("HumanoidRootPart")
+            if hrp then
+                local tokenExp = "exploracao_mapa"
+                NavegandoAtivo = true
+                AlvoAtualNavegacao = tokenExp
+
+                task.spawn(function()
+                    local dir = Vector3.new(math.cos(AnguloExploracao), 0, math.sin(AnguloExploracao))
+                    local pontoTeste = hrp.Position + (dir * 26)
+                    local perigo = VerificarPerigoAmbiente(pontoTeste, false)
+
+                    if perigo then
+                        AnguloExploracao = AnguloExploracao + math.rad(75)
+                        local dirLat = Vector3.new(math.cos(AnguloExploracao), 0, math.sin(AnguloExploracao))
+                        MoverAtePosicaoComSeguranca(hrp.Position + (dirLat * 18), { Token = tokenExp })
+                    else
+                        local andou = MoverAtePosicaoComSeguranca(pontoTeste, { Token = tokenExp })
+                        if not andou then
+                            AnguloExploracao = AnguloExploracao + math.rad(90)
+                        end
+                    end
+
+                    if AlvoAtualNavegacao == tokenExp then
+                        NavegandoAtivo = false
+                        AlvoAtualNavegacao = nil
+                    end
+                end)
+            end
+        end
+    end
+end)
+
+-- =========================================================================
+-- COMANDOS, REGRAS E ENVIO NO FORMATO {{pergunta}}\n{{regra}}
+-- =========================================================================
+local function EhPedidoEliminarJogador(msg)
+    local m = msg:lower()
+    local termos = {
+        "elimine ", "eliminar ", "mata ", "matar ", "expulsa ", "expulsar ",
+        "bane ", "banir ", "kicka ", "kill ", "eliminate ", "ban "
+    }
+    for _, t in ipairs(termos) do
+        if m:find(t, 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+local function TentarSalvarNaMemoria(player, msg)
+    local perfil = GetPerfilPlayer(player)
+    local lower = msg:lower()
+
+    local padroes = {
+        "^.-salva[r]?%s+na%s+mem[oó]ria:?%s*(.+)$",
+        "^.-salva[r]?%s+na%s+cabe[cç]a:?%s*(.+)$",
+        "^.-guarda[r]?%s+na%s+mem[oó]ria:?%s*(.+)$",
+        "^.-guarda[r]?%s+na%s+cabe[cç]a:?%s*(.+)$",
+        "^.-lembra[r]?%s+que:?%s*(.+)$",
+        "^.-save%s+to%s+memory:?%s*(.+)$",
+        "^.-remember%s+that:?%s*(.+)$"
+    }
+
+    for _, pat in ipairs(padroes) do
+        local conteudo = msg:match(pat) or lower:match(pat)
+        if conteudo then
+            conteudo = conteudo:match("^%s*(.-)%s*$") or ""
+            if #conteudo > 0 then
+                local registro = {
+                    Quem = perfil.SecondName,
+                    UserId = player.UserId,
+                    Conteudo = conteudo,
+                    Hora = os.time()
+                }
+                table.insert(perfil.MemoriasPlayer, registro)
+                table.insert(Memoria.NotasSalvas, registro)
+                SalvarMemoriaLocal()
+                return conteudo
+            end
+        end
+    end
+    return nil
+end
+
+local function SendChat(msg, idioma)
+    local textoFinal = SanitizarSaidaFinal(msg, idioma or "PT")
+    if not textoFinal then return end
+
+    local enviado = false
+    pcall(function()
+        if TextChatService.ChatVersion == Enum.ChatVersion.TextChatService then
+            local channels = TextChatService:FindFirstChild("TextChannels")
+            if channels then
+                local ch = channels:FindFirstChild("RBXGeneral") or channels:GetChildren()[1]
+                if ch and ch.SendAsync then
+                    ch:SendAsync(textoFinal)
+                    enviado = true
+                end
+            end
+        end
+    end)
+
+    if not enviado then
+        pcall(function()
+            local remote = ReplicatedStorage:FindFirstChild("SayMessageRequest", true)
+            if remote then
+                remote:FireServer(textoFinal, "All")
+            end
+        end)
+    end
+end
+
+local function MontarResumoHistorico(perfil)
+    local total = #perfil.Historico
+    if total == 0 then return "Primeira conversa." end
+    local inicio = math.max(1, total - 3)
+    local partes = {}
+    for i = inicio, total do
+        local h = perfil.Historico[i]
+        table.insert(partes, (h.Quem == "Player" and perfil.SecondName or "Voce") .. ": " .. h.Texto)
+    end
+    return table.concat(partes, " | ")
+end
+
+local function MontarMemoriasRelevantes(perfil)
+    local itens = {}
+    for i = math.max(1, #perfil.MemoriasPlayer - 2), #perfil.MemoriasPlayer do
+        table.insert(itens, perfil.MemoriasPlayer[i].Conteudo)
+    end
+    for i = math.max(1, #Memoria.NotasSalvas - 2), #Memoria.NotasSalvas do
+        local n = Memoria.NotasSalvas[i]
+        table.insert(itens, n.Quem .. ": " .. n.Conteudo)
+    end
+    return (#itens > 0) and table.concat(itens, " / ") or "Nenhuma."
+end
+
+local function RequestAPI(pergunta, player, perfil, idioma, regraExtra)
+    if CFG.SabedoriaIQ800 then
+        local sab = SabedoriaResponderLocal(pergunta)
+        if sab then
+            return SanitizarSaidaFinal(sab, idioma)
+        end
+    end
+
+    if not http_request then
+        AvisarPrivado("Erro Executor", "Nenhuma funcao http_request disponivel.")
+        return nil
+    end
+
+    local estilo = "Fale de forma natural, humana e descontraida."
+    if CFG.ModoEconomia18Bit then
+        estilo = "Responda bem seco, curto e direto ao ponto."
+    elseif CFG.ModoAtivacao == "Figger" then
+        estilo = "Responda rapido, atento e direto ao assunto."
+    end
+
+    local instrucaoIdioma = "Responda SOMENTE em Portugues."
+    if idioma == "EN" then
+        instrucaoIdioma = "Reply STRICTLY in English."
+    elseif idioma == "ES" then
+        instrucaoIdioma = "Responde ESTRICTAMENTE en Espanol."
+    end
+
+    local _, missoes, alertas = AnalisarTelaEMissoes()
+    local visaoEspacial = AnalisarParaOndePlayerAponta(player)
+    local limiteChars = CFG.ModoEconomia18Bit and 82 or 110
+    local infoTela = "Missao: " .. ((#missoes > 0) and missoes[1] or "nenhuma") .. " | Alerta: " .. ((#alertas > 0) and alertas[1] or "nenhum")
+
+    local regraCompleta = string.format(
+        "Regra: %s %s Humor: %s. Va direto ao ponto sem enrolar e feche a frase em ate %d caracteres. " ..
+        "Nunca diga que e bot, IA ou script. Jogador: %s | Onde aponta: %s | %s | Memorias: %s | Historico: %s%s",
+        instrucaoIdioma,
+        estilo,
+        CFG.HumorAtual,
+        limiteChars,
+        perfil.SecondName,
+        visaoEspacial,
+        infoTela,
+        MontarMemoriasRelevantes(perfil),
+        MontarResumoHistorico(perfil),
+        regraExtra and (" | " .. regraExtra) or ""
+    )
+
+    local corpoPrompt = tostring(pergunta) .. "\n" .. regraCompleta
+    local url = MontarURL(CFG.BaseURL, CFG.AskPath)
+
+    local ok, res = pcall(function()
+        return http_request({
+            Url = url,
+            Method = "POST",
+            Headers = {
+                ["Content-Type"] = "application/json",
+                ["Accept"] = "application/json"
+            },
+            Body = HttpService:JSONEncode({
+                prompt = corpoPrompt,
+                player = perfil.FirstName,
+                language = idioma
+            })
+        })
+    end)
+
+    if not ok or not res or res.StatusCode ~= 200 then
+        AvisarPrivado("Falha Servidor", "Status: " .. tostring(res and res.StatusCode or "sem resposta"))
+        return nil
+    end
+
+    local decodedOk, data = pcall(function()
+        return HttpService:JSONDecode(res.Body or "{}")
+    end)
+
+    if not decodedOk or type(data) ~= "table" then
+        return SanitizarSaidaFinal(res.Body, idioma)
+    end
+
+    local texto = data.response or data.text or data.reply or data.answer or data.message
+    if type(texto) ~= "string" or #texto == 0 then
+        return nil
+    end
+
+    return SanitizarSaidaFinal(texto, idioma)
+end
+
+-- =========================================================================
+-- COMANDOS DE CHAT (;b kit, ;bit help, ;roll, ;follow me, fly, rota, void)
+-- =========================================================================
+local function ExecutarComandoChat(player, msg)
+    local texto = msg:match("^%s*(.-)%s*$") or ""
+    local cmd = texto:lower()
+    local idioma = ResolverIdiomaJogador(player, msg)
+
+    if cmd == ";b kit" or cmd == ":b kit" then
+        RegistrarComandoMemoria(player, cmd)
+        if player.DisplayName == CFG.KitDisplayName and player.Name == CFG.KitUserName then
+            SendChat("Saindo agora.", idioma)
+            task.wait(0.25)
+            local okShut = pcall(function() game:Shutdown() end)
+            if not okShut then
+                local okKick = pcall(function() LocalPlayer:Kick("Saida solicitada.") end)
+                if not okKick then
+                    CFG.Ativo = false
+                    AvisarPrivado("Kit Bloqueado", "Bot desligado automaticamente.")
+                end
+            end
+        else
+            CFG.Ativo = false
+            AvisarPrivado("Acesso Negado", "Comando ;b kit negado; bot desligado automaticamente.")
+        end
+        SalvarMemoriaLocal()
+        return true
+    end
+
+    if cmd == ";bit help" or cmd == ":bit help" then
+        RegistrarComandoMemoria(player, cmd)
+        SendChat("Comandos: ;roll, ;roll cancel, ;follow me, ;unfollow, ;18-bit, ;pad, ;scan tela, ;sobreviver, ;jogar.", idioma)
+        task.wait(0.8)
+        SendChat("Modos: ;mod figger, ;mod pergunta, ;mod av. Peca 'bot me segue', 'bot voe' ou 'calcule uma rota'.", idioma)
+        SalvarMemoriaLocal()
+        return true
+    end
+
+    if cmd == ";scan tela" or cmd == ":scan tela" then
+        RegistrarComandoMemoria(player, cmd)
+        local textos, missoes, alertas = AnalisarTelaEMissoes()
+        SendChat("Tela lida: " .. tostring(#textos) .. " textos, " .. tostring(#missoes) .. " missoes, " .. tostring(#alertas) .. " alertas.", idioma)
+        return true
+    end
+
+    if cmd == ";sobreviver" or cmd == ":sobreviver" then
+        RegistrarComandoMemoria(player, cmd)
+        CFG.ModoSobrevivenciaAuto = true
+        ExecutarEvasaoSobrevivencia("comando chat")
+        SendChat("Modo sobrevivencia ativo e evasao executada.", idioma)
+        return true
+    end
+
+    if cmd == ";jogar" or cmd == ":jogar" then
+        RegistrarComandoMemoria(player, cmd)
+        CFG.ModoJogoAuto = true
+        CFG.ModoMissoesAuto = true
+        CFG.ExplorarMapaAuto = true
+        ExecutarPassoMissaoEJogo()
+        SendChat("Assumindo jogabilidade, missoes e exploracao.", idioma)
+        return true
+    end
+
+    if cmd == ";roll" or cmd == ":roll" then
+        RegistrarComandoMemoria(player, cmd)
+        local candidatos = {}
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p ~= LocalPlayer then table.insert(candidatos, p) end
+        end
+        if #candidatos == 0 then
+            SendChat("Nao tem mais ninguem aqui pra sortear.", idioma)
+            return true
+        end
+
+        local escolhido = candidatos[math.random(1, #candidatos)]
+        CFG.AlvoRoll = escolhido
+        CFG.MissaoRollAtiva = true
+        local perfilAlvo = GetPerfilPlayer(escolhido)
+        local idiomaAlvo = ResolverIdiomaJogador(escolhido, "oi")
+
+        SendChat("Sorteado: " .. escolhido.DisplayName .. ". Indo la falar.", idiomaAlvo)
+        IrAtePlayerComSeguranca(escolhido, function(chegou)
+            if CFG.MissaoRollAtiva and CFG.AlvoRoll == escolhido then
+                local fala = RequestAPI(
+                    "Puxe assunto de forma curta e natural com " .. perfilAlvo.SecondName .. " no jogo.",
+                    escolhido,
+                    perfilAlvo,
+                    idiomaAlvo
+                )
+                SendChat(fala or ("E ai " .. escolhido.DisplayName .. ", tudo certo?"), idiomaAlvo)
+            end
+        end)
+        SalvarMemoriaLocal()
+        return true
+    end
+
+    if cmd == ";roll cancel" or cmd == ":roll cancel" then
+        RegistrarComandoMemoria(player, cmd)
+        CFG.MissaoRollAtiva = false
+        CFG.AlvoRoll = nil
+        NavegandoAtivo = false
+        AlvoAtualNavegacao = nil
+        PararFly()
+        SendChat("Roletagem e missao canceladas.", idioma)
+        SalvarMemoriaLocal()
+        return true
+    end
+
+    if cmd == ";follow me" or cmd == ":follow me" or cmd:find("me segue", 1, true) or cmd:find("follow me", 1, true) then
+        RegistrarComandoMemoria(player, cmd)
+        CFG.JogadorSeguindo = player
+        SendChat("Fechou " .. player.DisplayName .. ", to te seguindo.", idioma)
+        IrAtePlayerComSeguranca(player)
+        SalvarMemoriaLocal()
+        return true
+    end
+
+    if cmd == ";unfollow" or cmd == ":unfollow" or cmd:find("para de seguir", 1, true) or cmd:find("stop following", 1, true) then
+        RegistrarComandoMemoria(player, cmd)
+        CFG.JogadorSeguindo = nil
+        NavegandoAtivo = false
+        AlvoAtualNavegacao = nil
+        PararFly()
+        SendChat("Beleza, parei de seguir.", idioma)
+        SalvarMemoriaLocal()
+        return true
+    end
+
+    if cmd == ";18-bit" or cmd == ":18-bit" then
+        RegistrarComandoMemoria(player, cmd)
+        CFG.ModoEconomia18Bit = true
+        SendChat("Modo 18-bit ativado.", idioma)
+        SalvarMemoriaLocal()
+        return true
+    end
+
+    if cmd == ";pad" or cmd == ":pad" then
+        RegistrarComandoMemoria(player, cmd)
+        CFG.Ativo = true
+        CFG.ModoEconomia18Bit = false
+        CFG.UsarApelido = false
+        CFG.ModoAtivacao = "Trigger"
+        CFG.MissaoRollAtiva = false
+        CFG.AlvoRoll = nil
+        CFG.JogadorSeguindo = nil
+        PararFly()
+        SendChat("Configuracao padrao restaurada.", idioma)
+        SalvarMemoriaLocal()
+        return true
+    end
+
+    if cmd == ";mod figger" or cmd == ":mod figger" then
+        RegistrarComandoMemoria(player, cmd)
+        CFG.UsarApelido = false
+        CFG.ModoAtivacao = "Figger"
+        SendChat("Modo Figger ativado.", idioma)
+        SalvarMemoriaLocal()
+        return true
+    end
+
+    if cmd == ";mod pergunta" or cmd == ":mod pergunta" then
+        RegistrarComandoMemoria(player, cmd)
+        CFG.UsarApelido = false
+        CFG.ModoAtivacao = "Pergunta"
+        SendChat("Modo Pergunta ativado.", idioma)
+        SalvarMemoriaLocal()
+        return true
+    end
+
+    if cmd == ";mod av" or cmd == ":mod av" then
+        RegistrarComandoMemoria(player, cmd)
+        CFG.ModoAtivacao = "AV"
+        SendChat("Modo AV silencioso ativado.", idioma)
+        SalvarMemoriaLocal()
+        return true
+    end
+
+    if cmd:find("calcule uma rota", 1, true) or cmd:find("calcula uma rota", 1, true) or cmd:find("me leve ate", 1, true) or cmd:find("me leve até", 1, true) or cmd:find("calculate a route", 1, true) then
+        RegistrarComandoMemoria(player, cmd)
+        CalcularRotaELevarJogador(player, texto, idioma)
+        SalvarMemoriaLocal()
+        return true
+    end
+
+    if cmd:find("voe ", 1, true) or cmd:find("voa ", 1, true) or cmd:find("fly ", 1, true) or cmd == "voe" or cmd == "voa" or cmd == "fly" then
+        RegistrarComandoMemoria(player, cmd)
+        local char = LocalPlayer.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        if hrp then
+            local origemSol = (player.Character and player.Character:FindFirstChild("HumanoidRootPart") and player.Character.HumanoidRootPart.Position) or hrp.Position
+            local lookSol = (player.Character and player.Character:FindFirstChild("HumanoidRootPart") and player.Character.HumanoidRootPart.CFrame.LookVector) or hrp.CFrame.LookVector
+            local destinoVoo = origemSol + (lookSol * 28) + Vector3.new(0, 8, 0)
+            SendChat("Subindo e voando pra la.", idioma)
+            task.spawn(function()
+                VoarAtePosicao(destinoVoo, 30, false)
+            end)
+        end
+        SalvarMemoriaLocal()
+        return true
+    end
+
+    if cmd:find("pula no void", 1, true) or cmd:find("pular no void", 1, true) or cmd:find("jump in the void", 1, true) then
+        RegistrarComandoMemoria(player, cmd)
+        local perfil = GetPerfilPlayer(player)
+        local char = LocalPlayer.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if not hrp or not hum then return true end
+
+        local pontoVoid = BuscarMarcadorVoidMaisProximo(hrp.Position)
+        if not pontoVoid then
+            SendChat("Ainda nao vi nenhuma borda aqui por perto.", idioma)
+            return true
+        end
+
+        local chance = math.clamp(perfil.Tolerancia, 25, 85)
+        if math.random(1, 100) > chance then
+            SendChat("Acho melhor eu nao ir por ali agora.", idioma)
+            return true
+        end
+
+        SendChat("Beleza, vou ate a borda ver isso.", idioma)
+        task.spawn(function()
+            local chegou = MoverAtePosicaoComSeguranca(pontoVoid.Posicao + Vector3.new(0, 3, 0), { IgnorarVoid = true })
+            if chegou and hum and hrp then
+                task.wait(0.2)
+                hum.Jump = true
+                hrp.AssemblyLinearVelocity = (hrp.CFrame.LookVector * 28) + Vector3.new(0, 35, 0)
+            end
+        end)
+        SalvarMemoriaLocal()
+        return true
+    end
+
+    return false
+end
+
+-- =========================================================================
+-- FILA, CONTINUAÇÃO POR VERBOS E DETECÇÃO POR PROXIMIDADE FRONTAL
+-- =========================================================================
+local FilaPrioritaria = {}
+
+local function EnfileirarMensagem(item)
+    for idx, existente in ipairs(FilaPrioritaria) do
+        if existente.Player == item.Player then
+            FilaPrioritaria[idx] = item
+            return
+        end
+    end
+
+    if #FilaPrioritaria >= CFG.MaxFila then
+        table.remove(FilaPrioritaria, #FilaPrioritaria)
+    end
+
+    table.insert(FilaPrioritaria, item)
+    table.sort(FilaPrioritaria, function(a, b)
+        if a.Prioridade == b.Prioridade then
+            return a.Timestamp < b.Timestamp
+        end
+        return a.Prioridade > b.Prioridade
+    end)
+end
+
+local function PlayerEstaNaFrentePerto(player)
+    local myChar = LocalPlayer.Character
+    local myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
+    local pChar = player and player.Character
+    local pHrp = pChar and pChar:FindFirstChild("HumanoidRootPart")
+    if not myHrp or not pHrp then return false end
+
+    local delta = pHrp.Position - myHrp.Position
+    local dist = delta.Magnitude
+    if dist > CFG.DistanciaFrenteDetectar then return false end
+
+    local dir = delta.Unit
+    local dot = myHrp.CFrame.LookVector:Dot(dir)
+    return dot >= 0.25
+end
+
+local function EhContinuacaoComVerbo(perfil, lowerMsg)
+    if not perfil.UltimaConversaTick or (tick() - perfil.UltimaConversaTick) > CFG.TempoContinuacao then
+        return false
+    end
+
+    local primeiraPalavra = lowerMsg:match("^%s*([%a%d]+)")
+    if not primeiraPalavra then return false end
+
+    if primeiraPalavra:match("^%d+$") or lowerMsg:find("?", 1, true) then
+        return true
+    end
+
+    for _, verbo in ipairs(CFG.VerbosContinuacao) do
+        if primeiraPalavra == verbo:lower() then
+            return true
+        end
+    end
+
+    return false
+end
+
+local function ExtrairMensagemAtivada(player, msg)
+    if CFG.ModoAtivacao == "AV" then return nil, 0 end
+
+    local trimmed = msg:match("^%s*(.-)%s*$") or ""
+    local lower = trimmed:lower()
+    local perfil = GetPerfilPlayer(player)
+
+    if CFG.UsarApelido or CFG.ModoAtivacao == "Apelido" then
+        local nick = (CFG.Apelido or ""):lower():match("^%s*(.-)%s*$") or ""
+        if #nick > 0 and lower:sub(1, #nick) == nick then
+            local nextChar = lower:sub(#nick + 1, #nick + 1)
+            if nextChar == "" or nextChar:match("[%s,:%-%!%?%.]") then
+                local resto = trimmed:sub(#nick + 1):gsub("^[%s,:%-%!%?%.]+", "")
+                return (#resto > 0) and resto or "Oi", 10
+            end
+        end
+        return nil, 0
+    elseif CFG.ModoAtivacao == "Trigger" then
+        for _, t in ipairs(CFG.ChatTriggers) do
+            local tl = t:lower()
+            if lower:sub(1, #tl) == tl then
+                local nextChar = lower:sub(#tl + 1, #tl + 1)
+                if nextChar == "" or nextChar:match("[%s,:%-%!%?%.]") then
+                    local resto = trimmed:sub(#tl + 1):gsub("^[%s,:%-%!%?%.]+", "")
+                    return (#resto > 0) and resto or "Oi", 8
+                end
+            elseif lower:find("%f[%a]" .. tl .. "%f[%A]") then
+                return trimmed, 7
+            end
+        end
+
+        if EhContinuacaoComVerbo(perfil, lower) then
+            return trimmed, 6
+        end
+
+        if PlayerEstaNaFrentePerto(player) and #trimmed >= 1 then
+            return trimmed, 6
+        end
+
+        return nil, 0
+    elseif CFG.ModoAtivacao == "Pergunta" then
+        if lower:find("?", 1, true) or PlayerEstaNaFrentePerto(player) or EhContinuacaoComVerbo(perfil, lower) then
+            return trimmed, 5
+        end
+        return nil, 0
+    elseif CFG.ModoAtivacao == "Figger" or CFG.ModoAtivacao == "Livre" then
+        if #trimmed >= 1 then
+            return trimmed, 4
+        end
+        return nil, 0
+    end
+
+    return nil, 0
+end
+
+local function ProcessarFila()
+    if CFG.ProcessandoFila then return end
+    CFG.ProcessandoFila = true
+
+    task.spawn(function()
+        while CFG.Ativo and #FilaPrioritaria > 0 do
+            local item = table.remove(FilaPrioritaria, 1)
+            if item and item.Player and item.Pergunta then
+                local player = item.Player
+                local perfil = GetPerfilPlayer(player)
+                local idioma = ResolverIdiomaJogador(player, item.MsgOriginal)
+                local msgLower = item.MsgOriginal:lower()
+
+                perfil.UltimaConversaTick = tick()
+                table.insert(perfil.Historico, {
+                    Quem = "Player",
+                    Texto = item.MsgOriginal,
+                    Idioma = idioma,
+                    Hora = os.time()
+                })
+
+                local resposta = nil
+                local salvo = TentarSalvarNaMemoria(player, item.MsgOriginal)
+
+                if salvo then
+                    if idioma == "EN" then
+                        resposta = "Saved in my head: " .. salvo
+                    elseif idioma == "ES" then
+                        resposta = "Guardado en mi memoria: " .. salvo
+                    else
+                        resposta = "Salvei na minha cabeca: " .. salvo
+                    end
+                elseif EhPedidoEliminarJogador(msgLower) then
+                    if idioma == "EN" then
+                        resposta = "I will not eliminate anyone here."
+                    elseif idioma == "ES" then
+                        resposta = "No voy a eliminar a nadie aqui."
+                    else
+                        resposta = "Eliminar jogador eu nao vou fazer nao."
+                    end
+                else
+                    local ganhoPerigo = AvaliarPerigoManipulacao(msgLower)
+                    if ganhoPerigo > 0 then
+                        perfil.Perigo = math.clamp(perfil.Perigo + ganhoPerigo, 0, 100)
+                    else
+                        perfil.Perigo = math.clamp(perfil.Perigo - 5, 0, 100)
+                    end
+
+                    resposta = RequestAPI(item.Pergunta, player, perfil, idioma)
+                end
+
+                if resposta then
+                    local final = SanitizarSaidaFinal(resposta, idioma)
+                    if final then
+                        table.insert(perfil.Historico, {
+                            Quem = "Bot",
+                            Texto = final,
+                            Idioma = idioma,
+                            Hora = os.time()
+                        })
+                        SalvarMemoriaLocal()
+                        SendChat(final, idioma)
+                    end
+                end
+            end
+
+            task.wait(math.clamp(CFG.DelayBase - (#FilaPrioritaria * 0.12), 0.6, 3.0))
+        end
+
+        CFG.ProcessandoFila = false
+    end)
+end
+
+-- =========================================================================
+-- ESCUTA DE CHAT E ATIVIDADE SOCIAL
+-- =========================================================================
+local AtividadeChat = {}
+
+local function OnChat(player, msg, uniqueKey)
+    if not CFG.Ativo then return end
+    if not player or player == LocalPlayer then return end
+    if type(msg) ~= "string" or #msg == 0 then return end
+
+    local dedupKey = uniqueKey or (tostring(player.UserId) .. ":" .. msg .. ":" .. tostring(math.floor(tick() * 2)))
+    if CFG.MensagensProcessadas[dedupKey] then return end
+    CFG.MensagensProcessadas[dedupKey] = tick()
+
+    for k, t in pairs(CFG.MensagensProcessadas) do
+        if tick() - t > 4 then
+            CFG.MensagensProcessadas[k] = nil
+        end
+    end
+
+    if ExecutarComandoChat(player, msg) then
+        return
+    end
+
+    local perfil = GetPerfilPlayer(player)
+    perfil.Interacoes += 1
+    local idioma = ResolverIdiomaJogador(player, msg)
+
+    local uid = player.UserId
+    local reg = AtividadeChat[uid]
+    if not reg or (tick() - reg.lastTick > 45) then
+        reg = { count = 1, lastTick = tick() }
+    else
+        reg.count += 1
+        reg.lastTick = tick()
+    end
+    AtividadeChat[uid] = reg
+
+    if reg.count >= CFG.MinMensagensParaSeguir and CFG.SeguirConversasAtivas and not CFG.JogadorSeguindo then
+        reg.count = 0
+        IrAtePlayerComSeguranca(player, function(chegou)
+            if chegou then
+                local fala = RequestAPI(
+                    "Puxe assunto de forma curta e natural com " .. perfil.SecondName .. " que estava conversando bastante no chat.",
+                    player,
+                    perfil,
+                    idioma
+                )
+                SendChat(fala or ("E ai " .. perfil.SecondName .. ", vi voce mandando varias ideias ai!"), idioma)
+            end
+        end)
+    end
+
+    local pergunta, prioridade = ExtrairMensagemAtivada(player, msg)
+    if not pergunta then return end
+
+    local now = tick()
+    if CFG.CooldownPlayer[uid] and now - CFG.CooldownPlayer[uid] < 1.0 then
+        return
+    end
+    CFG.CooldownPlayer[uid] = now
+
+    EnfileirarMensagem({
+        Player = player,
+        MsgOriginal = msg,
+        Pergunta = pergunta,
+        Prioridade = prioridade,
+        Timestamp = now
+    })
+    ProcessarFila()
+end
+
+for _, p in ipairs(Players:GetPlayers()) do
+    p.Chatted:Connect(function(m) OnChat(p, m) end)
+end
+
+Players.PlayerAdded:Connect(function(p)
+    p.Chatted:Connect(function(m) OnChat(p, m) end)
+end)
+
+pcall(function()
+    TextChatService.MessageReceived:Connect(function(textChatMessage)
+        if not textChatMessage then return end
+        local sender = nil
+        if textChatMessage.TextSource and textChatMessage.TextSource.UserId then
+            sender = Players:GetPlayerByUserId(textChatMessage.TextSource.UserId)
+        end
+        if not sender and textChatMessage.TextSource and textChatMessage.TextSource.Name then
+            sender = Players:FindFirstChild(textChatMessage.TextSource.Name)
+        end
+        local key = textChatMessage.MessageId and ("tcs:" .. tostring(textChatMessage.MessageId)) or nil
+        OnChat(sender, textChatMessage.Text, key)
+    end)
+end)
+
+-- Keep-alive
+task.spawn(function()
+    while true do
+        task.wait(25)
+        if CFG.Ativo and http_request then
+            pcall(function()
+                http_request({
+                    Url = MontarURL(CFG.BaseURL, CFG.PingPath),
+                    Method = "GET"
+                })
+            end)
+        end
+    end
+end)
+
+-- =========================================================================
+-- INTERFACE RAYFIELD + FALLBACK NATIVO PROTEGIDO
+-- =========================================================================
+local function CriarFallbackNativo()
+    local parentGui = nil
+    pcall(function() parentGui = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui") end)
+    parentGui = parentGui or CoreGui
+    if not parentGui then return end
+
+    pcall(function()
+        local old = parentGui:FindFirstChild("BotAI_V13_Fallback")
+        if old then old:Destroy() end
+    end)
+
+    local sg = Instance.new("ScreenGui")
+    sg.Name = "BotAI_V13_Fallback"
+    sg.ResetOnSpawn = false
+    pcall(function() sg.Parent = parentGui end)
+    if not sg.Parent then sg.Parent = CoreGui end
+
+    local frame = Instance.new("Frame")
+    frame.Size = UDim2.new(0, 270, 0, 210)
+    frame.Position = UDim2.new(0.5, -135, 0.5, -105)
+    frame.BackgroundColor3 = Color3.fromRGB(24, 26, 32)
+    frame.Active = true
+    frame.Draggable = true
+    frame.Parent = sg
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, -16, 0, 34)
+    lbl.Position = UDim2.new(0, 8, 0, 8)
+    lbl.BackgroundTransparency = 1
+    lbl.TextColor3 = Color3.fromRGB(240, 240, 240)
+    lbl.Font = Enum.Font.GothamBold
+    lbl.TextSize = 12
+    lbl.TextWrapped = true
+    lbl.Text = "V13.0 Autonomous AI GT (UI Nativa)"
+    lbl.Parent = frame
+    FallbackStatusLabel = lbl
+
+    local function addBtn(y, txt, fn)
+        local b = Instance.new("TextButton")
+        b.Size = UDim2.new(1, -16, 0, 28)
+        b.Position = UDim2.new(0, 8, 0, y)
+        b.BackgroundColor3 = Color3.fromRGB(45, 50, 62)
+        b.TextColor3 = Color3.fromRGB(255, 255, 255)
+        b.Font = Enum.Font.GothamSemibold
+        b.TextSize = 11
+        b.Text = txt
+        b.Parent = frame
+        b.MouseButton1Click:Connect(function() fn(b) end)
+    end
+
+    addBtn(48, "Ativar Bot: " .. (CFG.Ativo and "ON" or "OFF"), function(b)
+        CFG.Ativo = not CFG.Ativo
+        if not CFG.Ativo then PararFly() end
+        b.Text = "Ativar Bot: " .. (CFG.Ativo and "ON" or "OFF")
+        if CFG.Ativo and #FilaPrioritaria > 0 then ProcessarFila() end
+    end)
+
+    addBtn(82, "Sobrevivencia Auto: " .. (CFG.ModoSobrevivenciaAuto and "ON" or "OFF"), function(b)
+        CFG.ModoSobrevivenciaAuto = not CFG.ModoSobrevivenciaAuto
+        b.Text = "Sobrevivencia Auto: " .. (CFG.ModoSobrevivenciaAuto and "ON" or "OFF")
+    end)
+
+    addBtn(116, "Missoes / Jogar Auto: " .. (CFG.ModoMissoesAuto and "ON" or "OFF"), function(b)
+        CFG.ModoMissoesAuto = not CFG.ModoMissoesAuto
+        CFG.ModoJogoAuto = CFG.ModoMissoesAuto
+        b.Text = "Missoes / Jogar Auto: " .. (CFG.ModoMissoesAuto and "ON" or "OFF")
+    end)
+
+    addBtn(150, "Ler Tela e Missoes Agora", function()
+        local textos, missoes, alertas = AnalisarTelaEMissoes()
+        AvisarPrivado("Tela", "Textos:" .. #textos .. " Missoes:" .. #missoes .. " Alertas:" .. #alertas)
+    end)
+end
+
+local okLib, lib = pcall(function()
+    local src = game:HttpGet("https://sirius.menu/rayfield")
+    return loadstring(src)()
+end)
+
+if okLib and type(lib) == "table" and type(lib.CreateWindow) == "function" then
+    Rayfield = lib
+    local okWin, win = pcall(function()
+        return Rayfield:CreateWindow({
+            Name = "V13.0 Autonomous AI GT",
+            ConfigurationSaving = {Enabled = false}
+        })
+    end)
+    Window = okWin and win or nil
+end
+
+if not Window then
+    CriarFallbackNativo()
+else
+    local TabMain = Window:CreateTab("Principal")
+    local TabApelido = Window:CreateTab("Modos & Apelido")
+    local TabMapa = Window:CreateTab("Mapa & Parkour")
+    local TabSabedoria = Window:CreateTab("Sabedoria & IQ 800")
+    local TabMissoes = Window:CreateTab("Missoes & Sobrevivencia")
+    local TabComandos = Window:CreateTab("Comandos & Telemetria")
+
+    TabMain:CreateToggle({
+        Name = "Ativar Bot",
+        CurrentValue = CFG.Ativo,
+        Callback = function(v)
+            CFG.Ativo = v
+            if not v then PararFly() end
+            if v and #FilaPrioritaria > 0 then ProcessarFila() end
+        end
+    })
+
+    TabMain:CreateSlider({
+        Name = "Delay da Fila (s)",
+        Range = {0.6, 4.0},
+        Increment = 0.1,
+        CurrentValue = CFG.DelayBase,
+        Callback = function(v)
+            CFG.DelayBase = v
+        end
+    })
+
+    TabMain:CreateToggle({
+        Name = "Modo 18-bit (Respostas Secas)",
+        CurrentValue = CFG.ModoEconomia18Bit,
+        Callback = function(v)
+            CFG.ModoEconomia18Bit = v
+        end
+    })
+
+    TabMain:CreateButton({
+        Name = "Limpar Excesso de Memoria Agora",
+        Callback = function()
+            LimparMemoriaAntiga(true)
+            SalvarMemoriaLocal()
+            AvisarPrivado("Memoria Otimizada", "Registros antigos compactados com sucesso.")
+        end
+    })
+
+    TabApelido:CreateToggle({
+        Name = "Exigir Apelido para Ativar",
+        CurrentValue = CFG.UsarApelido,
+        Callback = function(v)
+            CFG.UsarApelido = v
+        end
+    })
+
+    TabApelido:CreateDropdown({
+        Name = "Modo de Resposta",
+        Options = {"Trigger", "Livre", "Pergunta", "Apelido", "Figger", "AV"},
+        CurrentOption = {CFG.ModoAtivacao},
+        Callback = function(v)
+            local escolhido = type(v) == "table" and v[1] or v
+            if escolhido then CFG.ModoAtivacao = escolhido end
+        end
+    })
+
+    TabApelido:CreateInput({
+        Name = "Digite o Apelido",
+        PlaceholderText = "Ex: Gemini",
+        RemoveTextAfterFocusLost = false,
+        Callback = function(text)
+            CFG.ApelidoInput = text
+        end
+    })
+
+    TabApelido:CreateButton({
+        Name = "Salvar Apelido",
+        Callback = function()
+            local limpo = (CFG.ApelidoInput or ""):match("^%s*(.-)%s*$") or ""
+            if #limpo > 0 then
+                CFG.Apelido = limpo
+                AvisarPrivado("Apelido Salvo", "Apelido: " .. CFG.Apelido)
+            end
+        end
+    })
+
+    TabMapa:CreateToggle({
+        Name = "Explorar Mapa e Marcar Bordas/Void",
+        CurrentValue = CFG.ExplorarMapaAuto,
+        Callback = function(v)
+            CFG.ExplorarMapaAuto = v
+        end
+    })
+
+    TabMapa:CreateToggle({
+        Name = "Parkour Profissional Automatico",
+        CurrentValue = CFG.ParkourAtivo,
+        Callback = function(v)
+            CFG.ParkourAtivo = v
+        end
+    })
+
+    TabMapa:CreateToggle({
+        Name = "Ir ate quem conversa muito",
+        CurrentValue = CFG.SeguirConversasAtivas,
+        Callback = function(v)
+            CFG.SeguirConversasAtivas = v
+        end
+    })
+
+    TabMapa:CreateButton({
+        Name = "Ver Status do Mapa Conhecido",
+        Callback = function()
+            local m = GarantirMapaAtual()
+            AvisarPrivado(
+                "Cartografia (" .. tostring(m.Percentual) .. "%)",
+                "Pontos: " .. tostring(#m.PontosSeguros) .. " | Marcadores: " .. tostring(#m.Marcadores)
+            )
+        end
+    })
+
+    TabSabedoria:CreateToggle({
+        Name = "Sabedoria IQ 800 (Respostas Taticas)",
+        CurrentValue = CFG.SabedoriaIQ800,
+        Callback = function(v)
+            CFG.SabedoriaIQ800 = v
+        end
+    })
+
+    TabSabedoria:CreateToggle({
+        Name = "Leitura de Tela, UI e Notificacoes",
+        CurrentValue = CFG.LeituraTelaAtiva,
+        Callback = function(v)
+            CFG.LeituraTelaAtiva = v
+        end
+    })
+
+    TabSabedoria:CreateButton({
+        Name = "Ler Tela e Missoes Agora",
+        Callback = function()
+            local textos, missoes, alertas = AnalisarTelaEMissoes()
+            AvisarPrivado(
+                "Leitura de Tela",
+                "Textos: " .. tostring(#textos) .. " | Missoes: " .. tostring(#missoes) .. " | Alertas: " .. tostring(#alertas)
+            )
+        end
+    })
+
+    TabMissoes:CreateToggle({
+        Name = "Sobrevivencia e Adaptacao a Desastres",
+        CurrentValue = CFG.ModoSobrevivenciaAuto,
+        Callback = function(v)
+            CFG.ModoSobrevivenciaAuto = v
+        end
+    })
+
+    TabMissoes:CreateToggle({
+        Name = "Completar Missoes Automaticamente",
+        CurrentValue = CFG.ModoMissoesAuto,
+        Callback = function(v)
+            CFG.ModoMissoesAuto = v
+        end
+    })
+
+    TabMissoes:CreateToggle({
+        Name = "Jogar o Jogo Automaticamente (Interagir)",
+        CurrentValue = CFG.ModoJogoAuto,
+        Callback = function(v)
+            CFG.ModoJogoAuto = v
+        end
+    })
+
+    TabMissoes:CreateButton({
+        Name = "Executar Evasao de Emergencia Agora",
+        Callback = function()
+            ExecutarEvasaoSobrevivencia("botao manual")
+        end
+    })
+
+    TabComandos:CreateButton({
+        Name = "Listar Comandos no Console (F9)",
+        Callback = function()
+            print("=== COMANDOS DO BOT V13 ===")
+            print(";bit help | ;roll | ;roll cancel | ;follow me | ;unfollow")
+            print(";18-bit | ;pad | ;mod figger | ;mod pergunta | ;mod av")
+            print(";scan tela | ;sobreviver | ;jogar | ;b kit")
+            AvisarPrivado("Comandos", "Lista enviada ao console (F9).")
+        end
+    })
+
+    TabComandos:CreateButton({
+        Name = "Ver Telemetria de Memoria e Alertas",
+        Callback = function()
+            AvisarPrivado(
+                "Telemetria",
+                "Eventos Tela: " .. tostring(#Memoria.EventosTela) .. " | Alertas: " .. tostring(#Memoria.AmeacasDetectadas)
+            )
+        end
+    })
+end
